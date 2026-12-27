@@ -6,7 +6,9 @@
 
 #include "drivetrain/drivetrain.h"
 #include "modules/drivetrain_ros.h"
+#include "modules/shaker_ros.h"
 #include "ros/ros_manager.h"
+#include "shaker/shaker.h"
 
 namespace config {
 
@@ -76,6 +78,32 @@ inline constexpr DrivetrainRos::Config kDrivetrainRos = {
     true,                       // publish odom -> base_link TF (false if an EKF does it)
     50,                         // odom period ms (20 Hz)
     100,                        // wheel_status period ms (10 Hz), 0 = off
+};
+
+// ----------------------------------------------------------------- shaker (ODrive S1 on UART)
+// Wiring and ODrive setup: docs/shaker-odrive.md
+constexpr bool kShakerEnabled = true;  // false on the rover without a shaker
+
+inline constexpr ShakerConfig kShaker = {
+    // UART: {port, ESP32 RX <- ODrive TX, ESP32 TX -> ODrive RX, baud, reply timeout ms}
+    // GPIO 16/17 are free on ESP32-WROOM; WROVER boards use them for PSRAM.
+    {2, 16, 17, 115200, 20},
+    1.0f,   // motorTurnsPerCycle: 1 = mass directly on the motor   TODO(measure)
+    2.0f,   // maxFrequency (Hz). Force grows with f^2: raise it step by step   TODO(measure)
+    0.5f,   // maxAcceleration (Hz/s)                               TODO(measure)
+    1000,   // cmdTimeoutMs: ramp to 0 if shaker/cmd stops arriving
+    1000,   // armTimeoutMs
+    2000,   // stopTimeoutMs
+    0.5f,   // watchdogTimeoutS: ODrive switches the motor off if the ESP32 goes silent
+    50,     // periodMs (about 20 Hz)
+    2,      // task priority (below drivetrain and micro-ROS)
+    0,      // task core
+};
+
+inline constexpr ShakerRos::Config kShakerRos = {
+    "shaker/cmd",    // subscribed, std_msgs/Float32, Hz
+    "shaker/state",  // published
+    200,             // state period ms (5 Hz)
 };
 
 }  // namespace config
