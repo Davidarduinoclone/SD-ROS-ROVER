@@ -41,16 +41,20 @@ esp32/
     ├── main.cpp              creates the objects, registers modules, starts tasks
     ├── hal/                  hardware drivers (no ROS, no control logic)
     │   ├── motor.h/.cpp      HBridgeMotor: LEDC PWM + direction pins
-    │   └── encoder.h/.cpp    QuadratureEncoder: PCNT hardware counter
+    │   ├── encoder.h/.cpp    QuadratureEncoder: PCNT hardware counter
+    │   └── odrive_uart.h/.cpp OdriveUart: ODrive ASCII protocol with checksums
     ├── control/
     │   └── pid.h/.cpp        Pid: velocity PID with feed-forward + anti-windup
     ├── drivetrain/
     │   └── drivetrain.h/.cpp Drivetrain: kinematics, per-wheel PID, odometry, control task
+    ├── shaker/
+    │   └── shaker.h/.cpp     Shaker: start/stop/fault logic for the ODrive S1, own task
     ├── ros/                  micro-ROS plumbing (no hardware)
     │   ├── ros_module.h      RosModule interface every ROS feature implements
     │   └── ros_manager.h/.cpp RosManager: agent connection, node, executor, ROS task
     └── modules/              glue between a subsystem and ROS
-        └── drivetrain_ros.h/.cpp  cmd_vel subscriber, odom/tf/wheel_status publishers
+        ├── drivetrain_ros.h/.cpp  cmd_vel subscriber, odom/tf/wheel_status publishers
+        └── shaker_ros.h/.cpp      shaker/cmd subscriber, shaker/state publisher
 ```
 
 Each layer only depends on the layers below it:
@@ -71,7 +75,7 @@ This separation is what makes the project easy to extend. For example, the drive
 
 ## 3. Threading model (FreeRTOS)
 
-The ESP32 has two CPU cores and runs FreeRTOS. The firmware uses two tasks:
+The ESP32 has two CPU cores and runs FreeRTOS. The drivetrain uses two tasks:
 
 | Task         | Core | Priority | Rate             | Job                                                     |
 |--------------|------|----------|------------------|---------------------------------------------------------|
@@ -80,7 +84,9 @@ The ESP32 has two CPU cores and runs FreeRTOS. The firmware uses two tasks:
 
 The Arduino `loop()` deletes itself; everything happens in these tasks.
 
-**Why two tasks?** The control loop must run at a steady rate. A serial hiccup or a slow agent must never delay the PID, otherwise the wheels jerk. The control task has higher priority and its own core, and uses `vTaskDelayUntil` for an exact period. The `micro_ros` task can block on serial without affecting motor control.
+The shaker adds a third, low-priority task (core 0, priority 2) that talks to the ODrive.
+
+**Why separate tasks?** The control loop must run at a steady rate. A serial hiccup or a slow agent must never delay the PID, otherwise the wheels jerk. The control task has higher priority and its own core, and uses `vTaskDelayUntil` for an exact period. The `micro_ros` task can block on serial without affecting motor control.
 
 **Rules that keep it safe:**
 
@@ -205,6 +211,8 @@ All topics without a leading `/` are placed under the node namespace (`config::k
 | `odom`                     | `nav_msgs/Odometry`           | out       | 20 Hz  | Pose (x, y, yaw) and body velocity in the `odom` frame       |
 | `/tf`                      | `tf2_msgs/TFMessage`          | out       | 20 Hz  | `odom → base_link` (if `publishTf` is true)                 |
 | `drivetrain/wheel_status`  | `std_msgs/Float32MultiArray`  | out       | 10 Hz  | Per wheel: `[target rad/s, measured rad/s, duty]`            |
+| `shaker/cmd`               | `std_msgs/Float32`            | in        | –      | Vibration frequency in Hz, sign = direction, 0 = stop       |
+| `shaker/state`             | `std_msgs/Float64MultiArray`  | out       | 5 Hz   | `[state, fault, target Hz, measured Hz, bus V, ODrive error bits]`, see [shaker-odrive.md](shaker-odrive.md) |
 
 Node name: `esp32_drivetrain`.
 
@@ -229,6 +237,7 @@ The other fields of `cmd_vel` (linear.y, angular.x...) are ignored. A differenti
 | Encoder B           | GPIO 35    | GPIO 39 (VN)|
 | Status LED          | GPIO 2 (on-board) |      |
 | micro-ROS serial    | USB (UART0, GPIO 1/3) |  |
+| Shaker ODrive S1    | RX GPIO 16, TX GPIO 17 (UART2), see [shaker-odrive.md](shaker-odrive.md) | |
 
 These are a starting point. Change them in `config.h` to match your wiring.
 
@@ -258,6 +267,9 @@ These are a starting point. Change them in `config.h` to match your wiring.
 | ESP32 boot / reset                     | Motors initialised to duty 0 before anything else runs                |
 | Command faster than the wheels allow   | Both wheels scaled down together (turn radius preserved)               |
 | Sudden large command                   | Limited by `maxWheelAccel`                                            |
+| No `shaker/cmd` for 1 s                | Shaker ramps to 0, then its motor is switched off                     |
+| ESP32 hangs or ODrive cable breaks     | ODrive's watchdog switches the shaker motor off after 0.5 s; it coasts |
+| ODrive error while shaking             | Motor off and fault latched until `shaker/cmd` 0; driving still works |
 | Hardware init fails (bad config)       | Firmware halts with motors off; status LED blinks fast (10 Hz)        |
 
 Teleop nodes publish continuously only while a key or the joystick is held. With `teleop_twist_keyboard`, the rover stops 0.5 s after the last key press, which is expected.
@@ -491,16 +503,16 @@ Each needs unique pins, a unique LEDC channel and its own encoder. Limits: 6 whe
 
 If a wheel has **no encoder**, it can't run its own PID. In that case, wire it in parallel with the encoded wheel on the same side, sharing one driver channel.
 
-### Example: a non-drive motor (the shaker)
+### The shaker (ODrive S1 over UART)
 
-The shaker's BLDC motor isn't part of the drivetrain. Give it its own hardware class (its ESC or driver, a speed loop if needed) and its own module, e.g. `ShakerRos`, subscribing to `shaker/cmd` (`std_msgs/Float32`, frequency in Hz) and publishing `shaker/state`. The pattern is the same as the IMU's, with one executor handle for the subscription. You can reuse `Pid` from `control/` and `QuadratureEncoder` or `HBridgeMotor` from `hal/` if they fit the hardware.
+The shaker follows this same pattern: `hal/odrive_uart` (hardware), `shaker/shaker` (logic and task) and `modules/shaker_ros` (ROS). Wiring, ODrive setup, use, fault codes and troubleshooting are in **[shaker-odrive.md](shaker-odrive.md)**.
 
 ### Resource limits to keep in mind
 
 | Resource                        | Limit                                            | Where it is set                                     |
 |---------------------------------|--------------------------------------------------|-----------------------------------------------------|
-| Publishers per node (micro-ROS) | 10                                               | micro-ROS build (`colcon.meta`); drivetrain uses 3  |
-| Subscriptions per node          | 5                                                | same; drivetrain uses 1                             |
+| Publishers per node (micro-ROS) | 10                                               | micro-ROS build (`colcon.meta`); drivetrain uses 3, shaker 1 |
+| Subscriptions per node          | 5                                                | same; drivetrain uses 1, shaker 1                   |
 | Services / clients              | 1 / 1                                            | same                                                |
 | RosManager modules              | 8                                                | `RosManager::kMaxModules`                           |
 | PCNT encoders                   | 8                                                | ESP32 hardware                                      |
@@ -550,4 +562,5 @@ Also prefix the TF frames in `config::kDrivetrainRos`, e.g. `"sensor_rover/odom"
 | Motors twitch or ESP32 resets when motors start | Power noise: shared ground, capacitors, separate supply for logic                                 |
 | Odometry drifts when turning                    | Calibrate track width (section 9, step 3). Skid steer always slips; add an IMU for heading        |
 | Rover stops while holding a teleop key          | Teleop publishing slower than 2 Hz. Raise its rate or increase `cmdTimeoutMs`                    |
+| Shaker problems                                 | See [shaker-odrive.md](shaker-odrive.md), section 7                                              |
 | Build fails in micro-ROS step                   | `pio run -t clean_microros`, then build again; needs internet and `git` on the first build       |
